@@ -49,6 +49,8 @@ class GraphQl implements FrontControllerInterface
 {
     private const METHOD_OPTIONS = 'OPTIONS';
 
+    private const METHOD_QUERY = 'QUERY';
+
     /**
      * @var \Magento\Framework\Webapi\Response
      * @deprecated 100.3.2
@@ -214,7 +216,7 @@ class GraphQl implements FrontControllerInterface
             $this->requestProcessor->validateRequest($request);
             $statusCode = $request->getMethod() === self::METHOD_OPTIONS ? 204 : 200;
 
-            if ($request->isGet() || $request->isPost()) {
+            if ($request->isGet() || $request->isPost() || $request->getMethod() === self::METHOD_QUERY) {
                 $parsedQuery = $this->queryParser->parse($query);
                 $data['parsedQuery'] = $parsedQuery;
 
@@ -297,13 +299,14 @@ class GraphQl implements FrontControllerInterface
      * @param RequestInterface $request
      * @return array
      * @throws SyntaxError
-     * @SuppressWarnings(PHPMD.CyclomaticComplexity)
      */
     private function getDataFromRequest(RequestInterface $request): array
     {
         $data = [];
         /** @var Http $request */
-        if ($request->isPost() && $request->getContent()) {
+        if (($request->isPost() || $request->getMethod() === self::METHOD_QUERY)
+            && $request->getContent() !== ''
+        ) {
             $content = $request->getContent();
             if ($this->maxRequestBodySize > 0 && strlen($content) > $this->maxRequestBodySize) {
                 throw new GraphQlInputException(
@@ -318,16 +321,46 @@ class GraphQl implements FrontControllerInterface
             }
         } elseif ($request->isGet()) {
             $data = $request->getParams();
-            try {
-                $data['variables'] = !empty($data['variables']) && is_string($data['variables'])
-                    ? $this->jsonSerializer->unserialize($data['variables'])
-                    : null;
-            } catch (\InvalidArgumentException) {
-                $source = new Source($data['variables']);
-                throw new SyntaxError($source, 0, 'Unable to parse the variables.');
-            }
+            $data['variables'] = $this->decodeVariables($data['variables'] ?? null);
         }
 
+        $this->validateRequestData($data);
+
         return $data;
+    }
+
+    /**
+     * Decode variables from a GET query string.
+     *
+     * @param mixed $variables
+     * @return mixed
+     * @throws SyntaxError
+     */
+    private function decodeVariables(mixed $variables): mixed
+    {
+        try {
+            return is_string($variables) && $variables !== ''
+                ? $this->jsonSerializer->unserialize($variables)
+                : null;
+        } catch (\InvalidArgumentException) {
+            throw new SyntaxError(new Source($variables), 0, 'Unable to parse the variables.');
+        }
+    }
+
+    /**
+     * Validate decoded request data before passing it to typed consumers.
+     *
+     * @param mixed $data
+     * @return void
+     * @throws SyntaxError
+     */
+    private function validateRequestData(mixed $data): void
+    {
+        if (!is_array($data)
+            || (isset($data['query']) && !is_string($data['query']))
+            || (isset($data['variables']) && !is_array($data['variables']))
+        ) {
+            throw new SyntaxError(new Source(''), 0, 'Unable to parse the request.');
+        }
     }
 }

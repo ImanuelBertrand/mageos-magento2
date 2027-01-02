@@ -1844,6 +1844,7 @@
                 <item name="DELETE" xsi:type="string">\Magento\Framework\App\Action\HttpDeleteActionInterface</item>
                 <item name="CONNECT" xsi:type="string">\Magento\Framework\App\Action\HttpConnectActionInterface</item>
                 <item name="PROPFIND" xsi:type="string">\Magento\Framework\App\Action\HttpPropfindActionInterface</item>
+                <item name="QUERY" xsi:type="string">\Magento\Framework\App\Action\HttpQueryActionInterface</item>
                 <item name="TRACE" xsi:type="string">\Magento\Framework\App\Action\HttpTraceActionInterface</item>
             </argument>
         </arguments>
@@ -1860,6 +1861,20 @@
             <argument name="notifiers" xsi:type="array">
                 <item name="runtime_cache_modifier" xsi:type="object">Magento\Framework\App\Cache\RuntimeStaleCacheStateModifier</item>
             </argument>
+        </arguments>
+    </type>
+    <!-- Limits in seconds, Guzzle has none by default. An override replaces the whole config, so set both -->
+    <virtualType name="Magento\Framework\HTTP\AsyncClient\GuzzleClient" type="GuzzleHttp\Client">
+        <arguments>
+            <argument name="config" xsi:type="array">
+                <item name="connect_timeout" xsi:type="number">10</item>
+                <item name="timeout" xsi:type="number">30</item>
+            </argument>
+        </arguments>
+    </virtualType>
+    <type name="Magento\Framework\HTTP\AsyncClient\GuzzleAsyncClient">
+        <arguments>
+            <argument name="client" xsi:type="object">Magento\Framework\HTTP\AsyncClient\GuzzleClient</argument>
         </arguments>
     </type>
     <preference for="Magento\Framework\HTTP\AsyncClientInterface" type="Magento\Framework\HTTP\AsyncClient\GuzzleAsyncClient" />

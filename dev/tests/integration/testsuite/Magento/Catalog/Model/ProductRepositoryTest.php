@@ -9,12 +9,19 @@ namespace Magento\Catalog\Model;
 
 use Magento\Catalog\Api\Data\ProductInterface;
 use Magento\Catalog\Api\ProductRepositoryInterface;
+use Magento\Catalog\Model\Indexer\Product\Price\Processor as PriceIndexer;
+use Magento\Catalog\Model\Product\Attribute\Source\Status;
 use Magento\Catalog\Model\Product\Media\ConfigInterface;
+use Magento\Catalog\Model\Product\Visibility;
 use Magento\Catalog\Model\ResourceModel\Product as ProductResource;
+use Magento\Catalog\Model\ResourceModel\Product\Collection as ProductCollection;
+use Magento\Catalog\Test\Fixture\Attribute as AttributeFixture;
 use Magento\Catalog\Test\Fixture\AttributeSet as AttributeSetFixture;
+use Magento\Catalog\Test\Fixture\Category as CategoryFixture;
 use Magento\Catalog\Test\Fixture\Product as ProductFixture;
 use Magento\Customer\Model\Group;
 use Magento\Framework\Api\SearchCriteriaBuilder;
+use Magento\Framework\Api\SortOrder;
 use Magento\Framework\App\Filesystem\DirectoryList;
 use Magento\Framework\Exception\CouldNotSaveException;
 use Magento\Framework\Exception\InputException;
@@ -34,6 +41,7 @@ use Magento\TestFramework\Fixture\DataFixture;
 use Magento\TestFramework\Fixture\DataFixtureStorage;
 use Magento\TestFramework\Fixture\DataFixtureStorageManager;
 use Magento\TestFramework\Fixture\DbIsolation;
+use Magento\TestFramework\Fixture\ScopeFixture;
 use Magento\TestFramework\Helper\Bootstrap;
 use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\TestCase;
@@ -516,6 +524,477 @@ class ProductRepositoryTest extends TestCase
                 'value' => $product2->getTierPrices()[0]->getValue()
             ]
         );
+    }
+
+    /**
+     * Verify list values and filtering when stored attribute values are missing.
+     *
+     * @param string $storeCode
+     * @param bool $filterByStatus
+     * @param array $expectedValues
+     * @param int $expectedTotalCount
+     * @return void
+     */
+    #[
+        AppArea('adminhtml'),
+        DbIsolation(true),
+        DataFixture(ScopeFixture::class, as: 'global_scope'),
+        DataFixture(ProductFixture::class, as: 'complete', scope: 'global_scope'),
+        DataFixture(ProductFixture::class, as: 'missing_status', scope: 'global_scope'),
+        DataFixture(ProductFixture::class, as: 'missing_visibility', scope: 'global_scope'),
+        DataFixture(ProductFixture::class, as: 'missing_both', scope: 'global_scope'),
+        DataProvider('getListWithMissingAttributeRowsDataProvider')
+    ]
+    public function testGetListWithMissingAttributeRows(
+        string $storeCode,
+        bool $filterByStatus,
+        array $expectedValues,
+        int $expectedTotalCount
+    ): void {
+        $connection = $this->productResource->getConnection();
+        $linkField = $this->productResource->getLinkField();
+        $statusAttribute = $this->productResource->getAttribute('status');
+        $complete = $this->fixtures->get('complete');
+        $connection->insertOnDuplicate(
+            $statusAttribute->getBackend()->getTable(),
+            [
+                $linkField => $complete->getData($linkField),
+                'attribute_id' => $statusAttribute->getId(),
+                'store_id' => $this->storeManager->getStore('default')->getId(),
+                'value' => Status::STATUS_DISABLED,
+            ],
+            ['value']
+        );
+
+        foreach ([
+            'missing_status' => ['status'],
+            'missing_visibility' => ['visibility'],
+            'missing_both' => ['status', 'visibility'],
+        ] as $fixtureName => $attributeCodes) {
+            $product = $this->fixtures->get($fixtureName);
+            foreach ($attributeCodes as $attributeCode) {
+                $attribute = $this->productResource->getAttribute($attributeCode);
+                $deletedRows = $connection->delete(
+                    $attribute->getBackend()->getTable(),
+                    [
+                        $linkField . ' = ?' => $product->getData($linkField),
+                        'attribute_id = ?' => $attribute->getId(),
+                    ]
+                );
+                $this->assertGreaterThan(0, $deletedRows, $fixtureName . ': ' . $attributeCode);
+            }
+        }
+
+        $skus = [];
+        foreach (['complete', 'missing_status', 'missing_visibility', 'missing_both'] as $fixtureName) {
+            $skus[$fixtureName] = $this->fixtures->get($fixtureName)->getSku();
+        }
+        $expectedBySku = [];
+        foreach ($expectedValues as $fixtureName => $values) {
+            $expectedBySku[$skus[$fixtureName]] = $values;
+        }
+        ksort($expectedBySku);
+
+        try {
+            $this->storeManager->setCurrentStore($storeCode);
+            $this->searchCriteriaBuilder->addFilter('sku', array_values($skus), 'in');
+            if ($filterByStatus) {
+                $this->searchCriteriaBuilder->addFilter('status', Status::STATUS_ENABLED);
+            }
+            $result = $this->productRepository->getList($this->searchCriteriaBuilder->create());
+            $actualBySku = [];
+            foreach ($result->getItems() as $product) {
+                $status = $product->getStatus();
+                $visibility = $product->getVisibility();
+                $actualBySku[$product->getSku()] = [
+                    $status === null ? null : (int) $status,
+                    $visibility === null ? null : (int) $visibility,
+                ];
+            }
+            ksort($actualBySku);
+
+            $this->assertSame($expectedBySku, $actualBySku);
+            $this->assertSame($expectedTotalCount, $result->getTotalCount());
+        } finally {
+            $this->storeManager->setCurrentStore($this->currentStore);
+        }
+    }
+
+    /**
+     * @return array
+     */
+    public static function getListWithMissingAttributeRowsDataProvider(): array
+    {
+        $globalValues = [
+            'complete' => [Status::STATUS_ENABLED, Visibility::VISIBILITY_BOTH],
+            'missing_status' => [Status::STATUS_ENABLED, Visibility::VISIBILITY_BOTH],
+            'missing_visibility' => [Status::STATUS_ENABLED, null],
+            'missing_both' => [Status::STATUS_ENABLED, null],
+        ];
+        $storeValues = $globalValues;
+        $storeValues['complete'][0] = Status::STATUS_DISABLED;
+
+        return [
+            'global scope without status filter' => ['admin', false, $globalValues, 4],
+            'global scope with enabled status filter' => [
+                'admin',
+                true,
+                [
+                    'complete' => $globalValues['complete'],
+                    'missing_visibility' => $globalValues['missing_visibility'],
+                ],
+                2,
+            ],
+            'store view without status filter' => ['default', false, $storeValues, 4],
+            'store view with enabled status filter' => [
+                'default',
+                true,
+                ['missing_visibility' => $storeValues['missing_visibility']],
+                1,
+            ],
+        ];
+    }
+
+    /**
+     * Sorting by price in a store view keeps products that have no price index row
+     *
+     * @param string $storeCode
+     * @param string $direction
+     * @param string[] $expectedSkus
+     */
+    #[
+        DataFixture(ProductFixture::class, ['sku' => 'sort-price-enabled', 'price' => 30]),
+        DataFixture(
+            ProductFixture::class,
+            ['sku' => 'sort-price-disabled', 'price' => 10, 'status' => Status::STATUS_DISABLED]
+        ),
+        DataFixture(
+            ProductFixture::class,
+            [
+                'sku' => 'sort-price-out-of-stock',
+                'price' => 20,
+                'extension_attributes' => ['stock_item' => ['is_in_stock' => false]],
+            ]
+        ),
+        DataFixture(ProductFixture::class, ['sku' => 'sort-price-no-website', 'price' => 40, 'website_ids' => []]),
+        DataProvider('sortByPriceDataProvider'),
+    ]
+    public function testGetListSortedByPriceKeepsAllProducts(
+        string $storeCode,
+        string $direction,
+        array $expectedSkus
+    ): void {
+        $this->objectManager->get(StoreManagerInterface::class)->setCurrentStore($storeCode);
+        $this->searchCriteriaBuilder->addFilter('sku', 'sort-price-%', 'like');
+        $this->assertSame(
+            count($expectedSkus),
+            $this->productRepository->getList($this->searchCriteriaBuilder->create())->getTotalCount(),
+            'Unsorted list'
+        );
+
+        $this->assertGetListSkus($expectedSkus, [['price', $direction]]);
+    }
+
+    /**
+     * @return array
+     */
+    public static function sortByPriceDataProvider(): array
+    {
+        $ascending = [
+            'sort-price-disabled',
+            'sort-price-out-of-stock',
+            'sort-price-enabled',
+            'sort-price-no-website',
+        ];
+
+        return [
+            'store view, ascending' => ['default', SortOrder::SORT_ASC, $ascending],
+            'store view, descending' => ['default', SortOrder::SORT_DESC, array_reverse($ascending)],
+            'all store views, ascending' => ['admin', SortOrder::SORT_ASC, $ascending],
+        ];
+    }
+
+    /**
+     * Sort orders given before and after price keep their place
+     *
+     * @param array $sortOrders
+     * @param string[] $expectedSkus
+     */
+    #[
+        DataFixture(ProductFixture::class, ['sku' => 'sort-price-enabled', 'price' => 30]),
+        DataFixture(
+            ProductFixture::class,
+            ['sku' => 'sort-price-disabled', 'price' => 10, 'status' => Status::STATUS_DISABLED]
+        ),
+        DataFixture(
+            ProductFixture::class,
+            [
+                'sku' => 'sort-price-out-of-stock',
+                'price' => 20,
+                'extension_attributes' => ['stock_item' => ['is_in_stock' => false]],
+            ]
+        ),
+        DataFixture(ProductFixture::class, ['sku' => 'sort-price-no-website', 'price' => 40, 'website_ids' => []]),
+        DataFixture(ProductFixture::class, ['sku' => 'sort-price-enabled-2', 'price' => 30]),
+        DataProvider('sortOrdersAroundPriceDataProvider'),
+    ]
+    public function testGetListKeepsSortOrderPositionAroundPrice(array $sortOrders, array $expectedSkus): void
+    {
+        $this->objectManager->get(StoreManagerInterface::class)->setCurrentStore('default');
+
+        $this->assertGetListSkus($expectedSkus, $sortOrders);
+    }
+
+    /**
+     * @return array
+     */
+    public static function sortOrdersAroundPriceDataProvider(): array
+    {
+        return [
+            'price, then sku' => [
+                [['price', SortOrder::SORT_ASC], ['sku', SortOrder::SORT_DESC]],
+                [
+                    'sort-price-disabled',
+                    'sort-price-out-of-stock',
+                    'sort-price-enabled-2',
+                    'sort-price-enabled',
+                    'sort-price-no-website',
+                ],
+            ],
+            'status, then price, then sku' => [
+                [['status', SortOrder::SORT_ASC], ['price', SortOrder::SORT_DESC], ['sku', SortOrder::SORT_ASC]],
+                [
+                    'sort-price-no-website',
+                    'sort-price-enabled',
+                    'sort-price-enabled-2',
+                    'sort-price-out-of-stock',
+                    'sort-price-disabled',
+                ],
+            ],
+        ];
+    }
+
+    /**
+     * Sorting by price works together with a price filter
+     */
+    #[
+        DataFixture(ProductFixture::class, ['sku' => 'sort-price-enabled', 'price' => 30]),
+        DataFixture(
+            ProductFixture::class,
+            ['sku' => 'sort-price-disabled', 'price' => 10, 'status' => Status::STATUS_DISABLED]
+        ),
+        DataFixture(
+            ProductFixture::class,
+            [
+                'sku' => 'sort-price-out-of-stock',
+                'price' => 20,
+                'extension_attributes' => ['stock_item' => ['is_in_stock' => false]],
+            ]
+        ),
+        DataFixture(ProductFixture::class, ['sku' => 'sort-price-no-website', 'price' => 40, 'website_ids' => []]),
+    ]
+    public function testGetListSortedByPriceWithPriceFilter(): void
+    {
+        $this->objectManager->get(StoreManagerInterface::class)->setCurrentStore('default');
+        $this->searchCriteriaBuilder->addFilter('price', 20, 'gteq');
+
+        $products = $this->assertGetListSkus(
+            ['sort-price-out-of-stock', 'sort-price-enabled', 'sort-price-no-website'],
+            [['price', SortOrder::SORT_ASC]]
+        );
+        $this->assertEquals(
+            [20, 30, 40],
+            array_map(fn (ProductInterface $product) => $product->getPrice(), $products)
+        );
+    }
+
+    /**
+     * Products are sorted by their indexed price and keep their own price in the result
+     */
+    #[
+        DataFixture(ProductFixture::class, ['sku' => 'sort-price-enabled', 'price' => 30]),
+        DataFixture(ProductFixture::class, ['sku' => 'sort-price-special', 'price' => 50, 'special_price' => 5]),
+        DataFixture(
+            ProductFixture::class,
+            ['sku' => 'sort-price-disabled', 'price' => 10, 'status' => Status::STATUS_DISABLED]
+        ),
+    ]
+    public function testGetListSortedByPriceUsesIndexedPrice(): void
+    {
+        $this->objectManager->get(StoreManagerInterface::class)->setCurrentStore('default');
+
+        $products = $this->assertGetListSkus(
+            ['sort-price-special', 'sort-price-disabled', 'sort-price-enabled'],
+            [['price', SortOrder::SORT_ASC]]
+        );
+        $this->assertEquals(
+            [50, 10, 30],
+            array_map(fn (ProductInterface $product) => $product->getPrice(), $products)
+        );
+        $this->assertEquals(
+            [2, 2, 2],
+            array_map(fn (ProductInterface $product) => $product->getTaxClassId(), $products)
+        );
+    }
+
+    /**
+     * Sorting by price does not affect a product attribute with the code "price_sort"
+     *
+     * @param string $storeCode
+     * @param bool $filterByAttribute
+     */
+    #[
+        DataFixture(
+            AttributeFixture::class,
+            ['attribute_code' => 'price_sort', 'frontend_input' => 'text', 'extension_attributes' => null]
+        ),
+        DataFixture(
+            ProductFixture::class,
+            [
+                'sku' => 'sort-price-enabled',
+                'price' => 30,
+                'custom_attributes' => [['attribute_code' => 'price_sort', 'value' => 'priority-0']],
+            ]
+        ),
+        DataFixture(
+            ProductFixture::class,
+            [
+                'sku' => 'sort-price-disabled',
+                'price' => 10,
+                'status' => Status::STATUS_DISABLED,
+                'custom_attributes' => [['attribute_code' => 'price_sort', 'value' => 'priority-0']],
+            ]
+        ),
+        DataProvider('priceSortAttributeDataProvider'),
+    ]
+    public function testGetListSortedByPriceKeepsPriceSortAttribute(string $storeCode, bool $filterByAttribute): void
+    {
+        $this->objectManager->get(StoreManagerInterface::class)->setCurrentStore($storeCode);
+        if ($filterByAttribute) {
+            $this->searchCriteriaBuilder->addFilter('price_sort', 'priority-0');
+        }
+
+        $products = $this->assertGetListSkus(
+            ['sort-price-disabled', 'sort-price-enabled'],
+            [['price', SortOrder::SORT_ASC]]
+        );
+        $this->assertSame(
+            ['priority-0', 'priority-0'],
+            array_map(
+                fn (ProductInterface $product) => $product->getCustomAttribute('price_sort')->getValue(),
+                $products
+            )
+        );
+    }
+
+    /**
+     * @return array
+     */
+    public static function priceSortAttributeDataProvider(): array
+    {
+        return [
+            'store view' => ['default', false],
+            'store view, filtered by the attribute' => ['default', true],
+            'all store views' => ['admin', false],
+            'all store views, filtered by the attribute' => ['admin', true],
+        ];
+    }
+
+    /**
+     * A store filter moves the collection from the default scope to a store view
+     */
+    #[
+        DataFixture(ProductFixture::class, ['sku' => 'sort-price-enabled', 'price' => 30]),
+        DataFixture(
+            ProductFixture::class,
+            ['sku' => 'sort-price-disabled', 'price' => 10, 'status' => Status::STATUS_DISABLED]
+        ),
+    ]
+    public function testGetListSortedByPriceWithStoreFilter(): void
+    {
+        $storeManager = $this->objectManager->get(StoreManagerInterface::class);
+        $storeId = $storeManager->getStore('default')->getId();
+        $storeManager->setCurrentStore('admin');
+        $this->searchCriteriaBuilder->addFilter('store_id', $storeId);
+
+        $this->assertGetListSkus(
+            ['sort-price-disabled', 'sort-price-enabled'],
+            [['price', SortOrder::SORT_ASC]]
+        );
+    }
+
+    /**
+     * Sorting by category position, then by price keeps the products without a price index row
+     */
+    #[
+        DataFixture(CategoryFixture::class, as: 'category'),
+        DataFixture(
+            ProductFixture::class,
+            ['sku' => 'sort-price-enabled', 'price' => 30, 'category_ids' => ['$category.id$']]
+        ),
+        DataFixture(
+            ProductFixture::class,
+            [
+                'sku' => 'sort-price-disabled',
+                'price' => 10,
+                'status' => Status::STATUS_DISABLED,
+                'category_ids' => ['$category.id$'],
+            ]
+        ),
+        DataFixture(
+            ProductFixture::class,
+            [
+                'sku' => 'sort-price-out-of-stock',
+                'price' => 20,
+                'extension_attributes' => ['stock_item' => ['is_in_stock' => false]],
+                'category_ids' => ['$category.id$'],
+            ]
+        ),
+        DataFixture(ProductFixture::class, ['sku' => 'sort-price-not-in-category', 'price' => 40]),
+    ]
+    public function testGetListSortedByPositionAndPriceInCategory(): void
+    {
+        $this->objectManager->get(StoreManagerInterface::class)->setCurrentStore('default');
+        $this->searchCriteriaBuilder->addFilter('category_id', $this->fixtures->get('category')->getId());
+
+        $this->assertGetListSkus(
+            ['sort-price-enabled', 'sort-price-out-of-stock', 'sort-price-disabled'],
+            [['position', SortOrder::SORT_ASC], ['price', SortOrder::SORT_DESC]]
+        );
+    }
+
+    /**
+     * Assert the SKUs and total count that getList returns for the test products
+     *
+     * @param string[] $expectedSkus
+     * @param array $sortOrders pairs of field and direction
+     * @return ProductInterface[]
+     */
+    private function assertGetListSkus(array $expectedSkus, array $sortOrders): array
+    {
+        // Fixtures are saved inside the test transaction, so the price index is not updated on save
+        $this->objectManager->get(PriceIndexer::class)->reindexList(
+            $this->objectManager->create(ProductCollection::class)
+                ->addAttributeToFilter('sku', ['like' => 'sort-price-%'])
+                ->getAllIds()
+        );
+        $this->searchCriteriaBuilder->addFilter('sku', 'sort-price-%', 'like');
+        foreach ($sortOrders as [$field, $direction]) {
+            $this->searchCriteriaBuilder->addSortOrder(
+                $this->objectManager->create(
+                    SortOrder::class,
+                    ['data' => [SortOrder::FIELD => $field, SortOrder::DIRECTION => $direction]]
+                )
+            );
+        }
+        $result = $this->productRepository->getList($this->searchCriteriaBuilder->create());
+
+        $products = array_values($result->getItems());
+        $skus = array_map(fn (ProductInterface $product) => $product->getSku(), $products);
+        $this->assertSame($expectedSkus, $skus);
+        $this->assertSame(count($expectedSkus), $result->getTotalCount());
+
+        return $products;
     }
 
     /**

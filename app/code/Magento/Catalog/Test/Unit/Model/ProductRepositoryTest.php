@@ -38,7 +38,9 @@ use Magento\Framework\Api\ImageContentValidatorInterface;
 use Magento\Framework\Api\ImageProcessorInterface;
 use Magento\Framework\Api\SearchCriteria\CollectionProcessorInterface;
 use Magento\Framework\Api\SearchCriteriaBuilder;
+use Magento\Framework\Api\SearchCriteria;
 use Magento\Framework\Api\SearchCriteriaInterface;
+use Magento\Framework\Api\SortOrder;
 use Magento\Framework\DB\Adapter\ConnectionException;
 use Magento\Framework\Filesystem;
 use Magento\Framework\Serialize\Serializer\Json;
@@ -929,18 +931,7 @@ class ProductRepositoryTest extends TestCase
         $this->collectionFactory->expects($this->once())->method('create')->willReturn($collectionMock);
         $this->product->method('getSku')->willReturn('simple');
         $collectionMock->expects($this->once())->method('addAttributeToSelect')->with('*');
-        $collectionMock->expects($this->exactly(2))->method('joinAttribute')
-            ->willReturnCallback(
-                function ($arg1, $arg2, $arg3, $arg4, $arg5) {
-                    if ($arg1 == 'status' && $arg2 == 'catalog_product/status' &&
-                        $arg3 == 'entity_id' && is_null($arg4) && $arg5 == 'inner') {
-                        return null;
-                    } elseif ($arg1 == 'visibility' && $arg2 == 'catalog_product/visibility' &&
-                        $arg3 == 'entity_id' && is_null($arg4) && $arg5 == 'inner') {
-                        return null;
-                    }
-                }
-            );
+        $collectionMock->expects($this->never())->method('joinAttribute');
         $this->collectionProcessor->expects($this->once())
             ->method('process')
             ->with($searchCriteriaMock, $collectionMock);
@@ -953,6 +944,33 @@ class ProductRepositoryTest extends TestCase
         $searchResultsMock->expects($this->once())->method('setItems')->with([$this->product]);
         $this->searchResultsFactory->expects($this->once())->method('create')->willReturn($searchResultsMock);
         $this->assertEquals($searchResultsMock, $this->model->getList($searchCriteriaMock));
+    }
+
+    /**
+     * With the flat catalog the price sort stays with the collection
+     *
+     * @return void
+     */
+    public function testGetListSortedByPriceWithFlatCatalogKeepsSortOrders(): void
+    {
+        $searchCriteria = new SearchCriteria();
+        $searchCriteria->setFilterGroups([]);
+        $searchCriteria->setSortOrders(
+            [new SortOrder([SortOrder::FIELD => 'price', SortOrder::DIRECTION => SortOrder::SORT_ASC])]
+        );
+        $collectionMock = $this->createMock(Collection::class);
+        $collectionMock->method('isEnabledFlat')->willReturn(true);
+        $collectionMock->method('getItems')->willReturn([]);
+        $this->collectionFactory->method('create')->willReturn($collectionMock);
+        $this->searchResultsFactory->method('create')
+            ->willReturn($this->createMock(ProductSearchResultsInterface::class));
+
+        $collectionMock->expects($this->never())->method('joinAttribute');
+        $this->collectionProcessor->expects($this->once())
+            ->method('process')
+            ->with($this->identicalTo($searchCriteria), $collectionMock);
+
+        $this->model->getList($searchCriteria);
     }
 
     /**

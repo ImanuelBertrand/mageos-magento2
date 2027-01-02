@@ -175,17 +175,65 @@ class Queue extends \Magento\Framework\Model\ResourceModel\Db\AbstractDb
                 ['queue' => $this->getQueueTable()],
                 'queue.id = queue_message_status.queue_id',
                 [QueueManagement::MESSAGE_QUEUE_NAME => 'name']
-            )->where(
-                'queue_message_status.status IN (?)',
-                [QueueManagement::MESSAGE_STATUS_NEW, QueueManagement::MESSAGE_STATUS_RETRY_REQUIRED]
-            )->where('queue.name = ?', $queueName)
+            )->where('queue_message_status.status = :status')
+            ->where('queue.name = ?', $queueName)
             ->order(['queue_message_status.updated_at ASC', 'queue_message_status.id ASC']);
 
         if ($limit) {
             $select->limit($limit);
         }
 
-        return $connection->fetchAll($select);
+        // One query per status, because the index can't provide the sort order for several statuses at once
+        $messages = array_merge(
+            $connection->fetchAll($select, ['status' => QueueManagement::MESSAGE_STATUS_NEW]),
+            $connection->fetchAll($select, ['status' => QueueManagement::MESSAGE_STATUS_RETRY_REQUIRED])
+        );
+        // Another consumer can push a message back for retry between the two queries, which returns it twice
+        $messages = array_column($messages, null, QueueManagement::MESSAGE_QUEUE_RELATION_ID);
+        usort($messages, static fn (array $first, array $second): int => [
+            $first[QueueManagement::MESSAGE_UPDATED_AT],
+            (int)$first[QueueManagement::MESSAGE_QUEUE_RELATION_ID]
+        ] <=> [
+            $second[QueueManagement::MESSAGE_UPDATED_AT],
+            (int)$second[QueueManagement::MESSAGE_QUEUE_RELATION_ID]
+        ]);
+
+        return array_slice($messages, 0, $limit ?: null);
+    }
+
+    /**
+     * Get IDs of message to queue relations which have the given status since before the given time.
+     *
+     * @param int $status
+     * @param int $timestamp
+     * @return string[]
+     */
+    public function getExpiredRelationIds(int $status, int $timestamp): array
+    {
+        $connection = $this->getConnection();
+        $select = $connection->select()
+            ->from($this->getMessageStatusTable(), ['id'])
+            ->where('status = ?', $status)
+            ->where('updated_at < ?', $connection->formatDate($timestamp));
+        return $connection->fetchCol($select);
+    }
+
+    /**
+     * Mark messages as 'to be deleted', except those which no longer have the given status.
+     *
+     * @param array $relationIds
+     * @param int $currentStatus
+     * @return void
+     */
+    public function markForDelete(array $relationIds, int $currentStatus): void
+    {
+        foreach (array_chunk($relationIds, $this->chunkSize) as $relationIdsChunk) {
+            $this->getConnection()->update(
+                $this->getMessageStatusTable(),
+                ['status' => QueueManagement::MESSAGE_STATUS_TO_BE_DELETED],
+                ['id IN (?)' => $relationIdsChunk, 'status = ?' => $currentStatus]
+            );
+        }
     }
 
     /**
